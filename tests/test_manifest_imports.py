@@ -428,3 +428,29 @@ def test_an_unparseable_python_file_fails_bless(tmp_path):
     (root / ".claude/hooks/main.py").write_text("def broken(:\n")
     r = run_kit(["bless", "--root", str(root)])
     assert r.returncode == 2 and "parse" in r.stderr
+
+
+@pytest.mark.parametrize("src", [
+    "import sys\nsys.modules['sys'].path.insert(0, 'x')",
+    "import sys\nsys.modules[\"sys\"].path = ['x']",
+    "import sys\nsys.modules['sys'].path.append('x')",
+    "import sys\nsys.modules.get('sys').path.insert(0, 'x')",
+    "import sys\nsys.modules['sys'].meta_path.insert(0, object())",
+    "import sys as s\ns.modules['sys'].path.insert(0, 'x')",
+    "import sys\nmod = sys.modules['sys']",
+    "from sys import modules\nmodules['sys'].path.insert(0, 'x')",
+])
+def test_sys_path_reached_through_sys_modules_is_dynamic(src):
+    import ast
+    assert M._imports(ast.parse(src))[1] is True
+
+
+@pytest.mark.parametrize("src", [
+    "import sys\nprint(sys.modules['sys'].version)",
+    "import sys\nn = len(sys.modules['sys'].path)",
+    "import sys\nm = sys.modules['json']",
+    "import sys\nsys.modules['json'].path.insert(0, 'x')",
+])
+def test_sys_modules_reads_that_do_not_touch_the_path_are_not_dynamic(src):
+    import ast
+    assert M._imports(ast.parse(src))[1] is False

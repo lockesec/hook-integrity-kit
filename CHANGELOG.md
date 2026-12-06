@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.0 (2026-12-06)
+
+- `check-command` reads `git checkout` and `git restore` past git's global options (`-C dir`,
+  `-c k=v`, `--work-tree=...`, `--git-dir=...`, `--no-pager`), the same way it already did for
+  `archive` and `bundle`, so `git -C . checkout -- .claude/hook-integrity.json` is refused like the
+  plain spelling.
+- `check-command` parses `tar` instead of matching one spelling: `--extract`, `--get`, the old style
+  with no dash (`tar xf`), clusters such as `-vxf`, and `-C` / `--directory` all count. An extraction
+  that names the baseline or config, or that extracts into a `.claude` directory, is refused;
+  listing and creating archives stay allowed.
+- The settings-link guard (`ln`, `link`, `cp -l`) normalises its operands, so `.claude/./settings.json`,
+  `.claude//settings.json` and `x/../.claude/settings.json` are caught.
+- The inline self-bless check sees `python3 -W ignore -c ...` and `python3 -X dev -c ...`, where the
+  option takes a separate value.
+- `git clean -fd` is no longer read as a dry run when an exclude pattern looks like `-n`
+  (`-e-n`, `-e -n`, `-fde-n`, `--exclude -n`); the value of `-e` / `--exclude` is skipped.
+- An unreadable script behind a user-level (`~/.claude`) hook no longer makes `verify` NOT EVALUABLE.
+  It is recorded as unreadable and shown as a global change, which is warn-only like the rest of the
+  global surface.
+- `sys.modules['sys'].path.insert(...)` (and `sys.modules.get('sys')`) now counts as a change to
+  `sys.path`, like `sys.path.insert(...)`.
+- `from pkg import *` for a package found on a `sys.path` directory a hook adds now hashes the
+  submodules listed in the package's `__all__`; when `__all__` is not a plain list of names the
+  hook is named NOT CHECKED.
+- Standard-library-named files (`base64.py`, ...) are looked for in every directory a hook adds to
+  `sys.path`, not only beside the hook, and hashed.
+- `check-write` has a new rule, `claude-settings-permissions`, on by default: an edit to
+  `.claude/settings*.json` that sets `permissions.defaultMode` to `bypassPermissions` or `acceptEdits`,
+  adds an allow entry for a whole tool (`*`, `Bash`, `Bash(*)`), or removes a deny entry is refused.
+  Narrower allow entries and new deny entries are fine, and only the change is judged. Switch it off
+  with `writes.disable` or `HOOK_KIT_ALLOW_HOOK_EDITS=1`.
+- A plugin hook command that uses a relative script path or `cd` is named NOT CHECKED, since the
+  plugin's directory is not the project root and the script that runs cannot be placed from the text.
+
 ## 0.1.1 (2026-11-09)
 
 - Python 3.11 or newer is required (3.9 and 3.10 are end-of-life). CI tests 3.11 to 3.14 on `ubuntu-latest`.

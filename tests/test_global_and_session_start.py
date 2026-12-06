@@ -228,3 +228,57 @@ def test_bless_include_global_names_unresolved_user_hooks(tmp_path):
     root = project_from_files(tmp_path, {".claude/hooks/a.py": "print(1)\n"}, hooks_block(".claude/hooks/a.py"))
     r = _bless(root, "--include-global", "--global-dir", str(gdir))
     assert r.returncode == 0 and "resolve to no readable script" in r.stdout
+
+
+@pytest.fixture
+def unreadable_global_script(blessed):
+    repo, g = blessed
+    script = g / "hooks" / "vendor-b.sh"
+    script.chmod(0)
+    try:
+        if script.stat().st_mode & 0o444 and _can_read(script):
+            pytest.skip("file permissions are not enforced for this user")
+        yield repo, g, script
+    finally:
+        script.chmod(0o644)
+
+
+def _can_read(p: Path) -> bool:
+    try:
+        p.read_bytes()
+        return True
+    except OSError:
+        return False
+
+
+def test_unreadable_global_script_is_warn_only_in_verify(unreadable_global_script):
+    repo, g, script = unreadable_global_script
+    r = run_kit(["verify", "--root", str(repo), "--global-dir", str(g)])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "NOT EVALUABLE" not in r.stdout + r.stderr
+    assert BANNER in r.stdout and "is unreadable" in r.stdout and "vendor-b.sh" in r.stdout
+
+
+def test_unreadable_global_script_is_named_by_check_global(unreadable_global_script):
+    repo, g, script = unreadable_global_script
+    base = {"global": M.build_global_section(g)}
+    assert [f["sha256"] for f in base["global"]["files"] if f["path"].endswith("vendor-b.sh")] \
+        == ["unreadable"]
+    out = M.check_global(base, g)
+    assert out["global_status"] == "drift" and "status" not in out
+    assert any("is unreadable" in c and "vendor-b.sh" in c for c in out["global_changes"])
+
+
+def test_unreadable_global_script_is_not_a_content_match_of_the_readable_one(blessed):
+    repo, g = blessed
+    base = {"global": M.build_global_section(g)}
+    script = g / "hooks" / "vendor-b.sh"
+    script.chmod(0)
+    try:
+        if _can_read(script):
+            pytest.skip("file permissions are not enforced for this user")
+        out = M.check_global(base, g)
+    finally:
+        script.chmod(0o644)
+    assert out["global_status"] == "drift"
+    assert any("vendor-b.sh" in c and "is unreadable" in c for c in out["global_changes"])

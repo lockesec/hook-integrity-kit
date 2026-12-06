@@ -169,7 +169,7 @@ def validate(cfg: dict, warn) -> None:
     _check_rules(w, "writes", "extra_block", warn)
     _check_rules(w, "writes", "extra_warn", warn)
     ids = ({r.id for r in writes.HARD_BLOCKS} | {r.id for r in writes.SOFT_WARNS}
-           | {"claude-settings-hooks"})
+           | {"claude-settings-hooks", "claude-settings-permissions"})
     _check_str_list(w, "writes", "disable", warn, ids)
     _warn_locked(w, "writes", warn)
     scopes = w.get("agent_scopes")

@@ -75,7 +75,12 @@ anywhere but under a `src/` directory (defence in depth; see the hook command be
 and **any edit that changes a `hooks` block** in `.claude/settings*.json`, the `hooks` or `mcpServers` of a repo-local plugin (`.claude/plugins/**/hooks.json`, `plugin.json`) and the `mcpServers` of `.mcp.json`. The
 settings rule computes the block (and the whole `env` block, as
 `verify` does) before and after the edit, so permission and model edits
-still work, and any `env` change is refused; content it cannot parse is refused. Notes only: edits to hook
+still work, and any `env` change is refused; content it cannot parse is refused. A second rule, `claude-settings-permissions`, refuses an edit to
+`.claude/settings*.json` that widens trust: `permissions.defaultMode` newly set to `bypassPermissions` or
+`acceptEdits`, a newly added `allow` entry that grants a whole tool (`*`, `Bash`, `Bash(*)`, `Bash(:*)`; the
+read-only tools `Read`, `Glob`, `Grep` are exempt), or a removed `deny` entry. Only the change is judged;
+narrower allow entries and new deny entries pass. It is on by default, honours
+`HOOK_KIT_ALLOW_HOOK_EDITS=1`, and a config can list it in `writes.disable`. Notes only: edits to hook
 scripts, and secret-shaped content. Optional per-agent write scopes (see below).
 
 **`check-gate-config`** (Write, Edit, MultiEdit). Refuses modifying an EXISTING

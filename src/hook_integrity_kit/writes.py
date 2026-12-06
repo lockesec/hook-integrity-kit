@@ -55,6 +55,7 @@ from .manifest import hook_controls, pinned_env, settings_surface_hash
 
 WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 HOOK_EDIT_OVERRIDE = "HOOK_KIT_ALLOW_HOOK_EDITS"
+PERMISSIONS_RULE = "claude-settings-permissions"
 
 
 @dataclass(frozen=True)
@@ -298,6 +299,29 @@ def _registration_of(text: Optional[str], kind: str) -> Optional[Tuple[str, bool
     return hashlib.sha256(canon.encode("utf-8")).hexdigest(), bool(body)
 
 
+def _text_after(tool: str, ti: dict, current_text: Optional[str]) -> Optional[str]:
+    """The text the file holds after this Write, Edit or MultiEdit, or None when it cannot be
+    worked out (another tool, a malformed call, an edit that does not apply: the tool itself
+    will reject it)."""
+    if tool == "Write":
+        new_text = ti.get("content")
+        return new_text if isinstance(new_text, str) else None
+    if tool not in ("Edit", "MultiEdit"):
+        return None
+    edits = ti.get("edits") if tool == "MultiEdit" else [ti]
+    # An absent file is empty text: Claude Code creates it from an edit whose
+    # old_string is empty, so the edit is applied and judged like a Write.
+    new_text = current_text if current_text is not None else ""
+    for e in edits or []:
+        if not isinstance(e, dict):
+            return None
+        new_text = _apply_edit(new_text, e.get("old_string"), e.get("new_string"),
+                               bool(e.get("replace_all")))
+        if new_text is None:
+            return None
+    return new_text
+
+
 def settings_hooks_change(tool: str, ti: dict, fp: str, cwd: Optional[str],
                           kind: Optional[str] = None) -> Optional[str]:
     """Why this write changes a settings hooks block, or None if it does not. ``kind`` is a
@@ -317,23 +341,8 @@ def settings_hooks_change(tool: str, ti: dict, fp: str, cwd: Optional[str],
     surface = _surface_of if kind is None else (lambda t: _registration_of(t, kind))
     before = surface(current_text)
 
-    if tool == "Write":
-        new_text = ti.get("content")
-        if not isinstance(new_text, str):
-            return None
-    elif tool in ("Edit", "MultiEdit"):
-        edits = ti.get("edits") if tool == "MultiEdit" else [ti]
-        # An absent file is empty text: Claude Code creates it from an edit whose
-        # old_string is empty, so the edit is applied and judged like a Write.
-        new_text = current_text if current_text is not None else ""
-        for e in edits or []:
-            if not isinstance(e, dict):
-                return None
-            new_text = _apply_edit(new_text, e.get("old_string"), e.get("new_string"),
-                                   bool(e.get("replace_all")))
-            if new_text is None:
-                return None
-    else:
+    new_text = _text_after(tool, ti, current_text)
+    if new_text is None:
         return None
 
     after = surface(new_text)
@@ -352,6 +361,80 @@ def settings_hooks_change(tool: str, ti: dict, fp: str, cwd: Optional[str],
         return ("it changes the `hooks` block, the `env` block (any key: "
                 "PATH, PYTHON*, OPENSSL_CONF, proxy and index settings, ...), or a key that switches hooks off or "
                 "narrows them (disableAllHooks, allowManagedHooksOnly, ...)")
+    return None
+
+
+# ── permission escalations in settings ──────────────────────────────────────
+
+#: Default modes that stop Claude Code asking before it acts.
+_ESCALATING_MODES = frozenset(("bypassPermissions", "acceptEdits"))
+#: Tools whose catch-all allow entry only reads.
+_READ_ONLY_TOOLS = frozenset(("Read", "Glob", "Grep", "LS", "NotebookRead"))
+_BROAD_ALLOW = re.compile(r"^(?:\*+|(\w[\w.-]*)(?:\(\s*(?::?\*+(?::\*+)?)?\s*\))?)$")
+
+
+def _broad_allow(entry: object) -> bool:
+    """An allow entry that grants a whole tool: ``*``, a bare tool name (``Bash``) or a tool
+    with a catch-all argument (``Bash(*)``, ``Bash(:*)``), other than the read-only tools."""
+    if not isinstance(entry, str):
+        return False
+    m = _BROAD_ALLOW.match(entry.strip())
+    if not m:
+        return False
+    return m.group(1) is None or m.group(1) not in _READ_ONLY_TOOLS
+
+
+def _permissions_of(text: Optional[str]) -> Optional[dict]:
+    """The ``permissions`` object of a settings text ({} when there is none or the text is
+    empty); None when the text is not a JSON object."""
+    if text is None or not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    perm = data.get("permissions")
+    return perm if isinstance(perm, dict) else {}
+
+
+def _entries_of(perm: dict, key: str) -> List[str]:
+    raw = perm.get(key)
+    return [e.strip() for e in raw if isinstance(e, str)] if isinstance(raw, list) else []
+
+
+def permission_escalation(tool: str, ti: dict, fp: str, cwd: Optional[str]) -> Optional[str]:
+    """Why this write to a settings file widens what Claude Code may do without asking, or
+    None: a ``permissions.defaultMode`` of ``bypassPermissions`` or ``acceptEdits`` newly set,
+    a newly added allow entry that grants a whole tool (``*``, ``Bash``, ``Bash(*)``), or a deny
+    entry that is removed. Only the CHANGE is judged: a file that already holds a broad entry
+    can still be edited elsewhere. A write whose result cannot be read is left to the hooks rule."""
+    path = Path(fp)
+    if not path.is_absolute() and cwd:
+        path = Path(cwd) / path
+    try:
+        current_text = path.read_text(encoding="utf-8") if path.is_file() else None
+    except OSError:
+        current_text = None
+    new_text = _text_after(tool, ti, current_text)
+    after = _permissions_of(new_text)
+    if after is None:
+        return None
+    before = _permissions_of(current_text)
+    if before is None:
+        before = {}                       # an unreadable file grants nothing to compare to
+    mode = after.get("defaultMode")
+    if mode in _ESCALATING_MODES and before.get("defaultMode") != mode:
+        return f"it sets `permissions.defaultMode` to `{mode}`, which stops Claude Code asking first"
+    old_allow = set(_entries_of(before, "allow"))
+    added = [e for e in _entries_of(after, "allow") if e not in old_allow and _broad_allow(e)]
+    if added:
+        return f"it adds the allow entry `{added[0]}`, which grants a whole tool without asking"
+    kept = set(_entries_of(after, "deny"))
+    removed = [e for e in _entries_of(before, "deny") if e not in kept]
+    if removed:
+        return f"it removes the deny entry `{removed[0]}`"
     return None
 
 
@@ -472,6 +555,12 @@ def active_rules(cfg: dict) -> Tuple[List[PathRule], List[PathRule], bool, List[
     return hard, soft, "claude-settings-hooks" not in disabled, warnings
 
 
+def permissions_rule_on(cfg: dict) -> bool:
+    """Is the ``claude-settings-permissions`` rule on? It is by default; a config can list
+    it in ``writes.disable`` (it is not one of the locked rules)."""
+    return PERMISSIONS_RULE not in cfgmod.disabled_ids(cfg, "writes")
+
+
 def decide(payload: dict, cfg: dict) -> Tuple[str, str]:
     """('deny' | 'nudge' | 'allow', message). Pure: no printing."""
     tool = payload.get("tool_name")
@@ -517,6 +606,14 @@ def decide(payload: dict, cfg: dict) -> Tuple[str, str]:
                             "tool calls and sessions, so a person should make this change "
                             "and then run `hook-integrity-kit bless`. Other settings "
                             "(permissions, model, other env keys) can be edited normally.")
+
+    if permissions_rule_on(cfg) and any(is_settings_file(f) for f in forms):
+        why = permission_escalation(tool, ti, real, cwd)
+        if why and os.environ.get(HOOK_EDIT_OVERRIDE) != "1":
+            return "deny", (f"BLOCKED: this edit to {fp}{via} is refused because {why} "
+                            f"(rule {PERMISSIONS_RULE}). It widens what runs without a prompt, "
+                            "so a person should make this change. Other permission edits "
+                            "(narrower allow entries, new deny entries) are fine.")
 
     if settings_rule:
         for f in forms:

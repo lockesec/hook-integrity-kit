@@ -780,6 +780,28 @@ def not_checked_handlers(hooks_block: dict, label: str, root: Path,
     return out
 
 
+_CD_WORD = re.compile(r"(?:^|[;&|(\s])(?:cd|pushd)(?=\s|$)")
+
+
+def _plugin_command_notes(entry: dict, label: str) -> List[str]:
+    """NOT CHECKED notes for a plugin hook command whose scripts cannot be placed from its
+    text. The plugin's directory is not the project root: a relative script path
+    (``bash run.sh``, ``./run.sh``) or a ``cd`` makes the file that runs depend on where the
+    command starts, which the kit does not model for plugins. A command that stays on
+    ``${CLAUDE_PLUGIN_ROOT}`` or ``${CLAUDE_PROJECT_DIR}`` is followed and stays quiet."""
+    notes: List[str] = []
+    for text in _texts(entry):
+        relative = [w for w in (t.strip("\"'") for t in re.split(r"[\s;&|()]+", text))
+                    if w and not w.startswith(("-", "$", "/", "~")) and "://" not in w
+                    and (Path(w).suffix in SCRIPT_SUFFIXES or w.startswith(("./", "../")))]
+        if relative or _CD_WORD.search(text):
+            why = (f"relative path {relative[0]}" if relative else "a `cd`")
+            notes.append(f"{label}: plugin hook command `{text.strip()[:120]}` uses {why}: "
+                         "the scripts it starts depend on where it runs, so they are "
+                         "not followed or hashed (NOT CHECKED)")
+    return notes
+
+
 class Registrations:
     """Every hook block the kit reads, from any origin, resolved the same way."""
 
@@ -804,6 +826,8 @@ class Registrations:
                 self.kit_registrations += 1
             if plugin_root is None:
                 self.texts.append((event_prefix + event, "\n".join(_texts(entry))))
+            else:
+                self.not_checked += _plugin_command_notes(entry, label)
             rels, ext = script_refs(entry, root, plugin_root)
             for rel in rels:
                 self.scripts.setdefault(rel, set()).add(event_prefix + event)
@@ -1065,6 +1089,27 @@ def _plain_read(node: ast.AST, parent: Optional[ast.AST]) -> bool:
     return False
 
 
+def _is_sys_modules(node: ast.AST, sys_names: Set[str], watched: Set[str]) -> bool:
+    """``sys.modules`` (under any alias of ``sys``), or a name bound by ``from sys import modules``."""
+    if isinstance(node, ast.Attribute):
+        return node.attr == "modules" and isinstance(node.value, ast.Name) \
+            and node.value.id in sys_names
+    return isinstance(node, ast.Name) and node.id in watched
+
+
+def _is_sys_module_lookup(node: ast.AST, sys_names: Set[str], watched: Set[str]) -> bool:
+    """``sys.modules['sys']`` or ``sys.modules.get('sys')``: the ``sys`` module object
+    fetched through the module table, which is ``sys`` by another name."""
+    def is_sys(c: ast.AST) -> bool:
+        return isinstance(c, ast.Constant) and c.value == "sys"
+    if isinstance(node, ast.Subscript):
+        return _is_sys_modules(node.value, sys_names, watched) and is_sys(node.slice)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr in ("get", "__getitem__") and node.args:
+        return _is_sys_modules(node.func.value, sys_names, watched) and is_sys(node.args[0])
+    return False
+
+
 def _imports(tree: ast.AST, folded: frozenset = frozenset()) -> Tuple[Set[str], bool]:
     """(top-level imported names, whether the file changes the import machinery or
     loads code dynamically). The AST, not a regex: it sees imports inside functions
@@ -1124,6 +1169,9 @@ def _imports(tree: ast.AST, folded: frozenset = frozenset()) -> Tuple[Set[str], 
         elif isinstance(node, ast.Attribute):
             if node.attr in _DYNAMIC_NAMES:
                 dynamic = True
+            if (node.attr in _SYS_WATCH and _is_sys_module_lookup(node.value, sys_names, watched)
+                    and (not isinstance(node.ctx, ast.Load) or not _plain_read(node, par))):
+                dynamic = True           # `sys.modules['sys'].path.insert(...)`
             if node.attr == "sys" or (node.attr == "__dict__" and isinstance(
                     node.value, ast.Name) and node.value.id in sys_names):
                 dynamic = True           # `os.sys.path`, `sys.__dict__['path']`: sys by another name
@@ -1131,6 +1179,9 @@ def _imports(tree: ast.AST, folded: frozenset = frozenset()) -> Tuple[Set[str], 
                     and node.value.id in sys_names and id(node) not in folded):
                 if not isinstance(node.ctx, ast.Load) or not _plain_read(node, par):
                     dynamic = True
+        if _is_sys_module_lookup(node, sys_names, watched) and not (
+                isinstance(par, ast.Attribute) and par.value is node):
+            dynamic = True               # the module object itself is passed or aliased
         if isinstance(node, ast.Call):
             f = node.func
             if isinstance(f, ast.Name) and f.id in ("globals", "locals") and len(sys_names) > 0 \
@@ -1337,6 +1388,72 @@ def _dotted_imports(tree: ast.AST) -> Set[str]:
     return out
 
 
+def _all_names(tree: ast.AST) -> Tuple[List[str], bool]:
+    """(names a module lists in ``__all__``, whether every one could be read). Reads the
+    constant lists and tuples of an assignment, ``+=``, ``append`` and ``extend``; anything
+    else that touches ``__all__`` (a comprehension, another module's list) is not static."""
+    names: List[str] = []
+    static = True
+
+    def take(value: Optional[ast.AST]) -> None:
+        nonlocal static
+        if isinstance(value, (ast.List, ast.Tuple)) and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts):
+            names.extend(e.value for e in value.elts)         # type: ignore[attr-defined]
+        else:
+            static = False
+
+    def is_all(t: ast.AST) -> bool:
+        return isinstance(t, ast.Name) and t.id == "__all__"
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and any(is_all(t) for t in n.targets):
+            take(n.value)
+        elif isinstance(n, (ast.AugAssign, ast.AnnAssign)) and is_all(n.target):
+            take(n.value)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and is_all(n.func.value):
+            if n.func.attr == "extend" and len(n.args) == 1:
+                take(n.args[0])
+            elif n.func.attr == "append" and len(n.args) == 1 \
+                    and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+                names.append(n.args[0].value)
+            else:
+                static = False
+    return names, static
+
+
+def _star_import_submodules(tree: ast.AST, extras: Sequence[Path], rel: str
+                            ) -> Tuple[Set[str], List[str]]:
+    """Dotted submodule names a ``from pkg import *`` loads from a package found in a
+    ``sys.path`` extra directory: the names in the package's ``__all__`` (each is imported
+    as a submodule when the package has one of that name), plus a note when ``__all__``
+    cannot be read from the file alone."""
+    dotted: Set[str] = set()
+    notes: List[str] = []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.ImportFrom) and n.level == 0 and n.module
+                and any(a.name == "*" for a in n.names)):
+            continue
+        for d in extras:
+            files = _dotted_files(d, n.module)
+            if not files or not files[-1].name.startswith("__init__"):
+                continue                         # not a package here: no submodule to load
+            init = files[-1]
+            try:
+                if init.suffix not in (".py", ".pyw"):
+                    raise ValueError("compiled")
+                names, static = _all_names(ast.parse(init.read_text(encoding="utf-8")))
+            except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+                names, static = [], False
+            dotted.update(f"{n.module}.{x}" for x in names)
+            if not static:
+                notes.append(f"{rel} does `from {n.module} import *` from a package on "
+                             f"sys.path whose __all__ in {init.name} is not a plain list "
+                             "of names: the submodules it loads are NOT CHECKED (not hashed)")
+    return dotted, notes
+
+
 def _relative_files(path: Path, tree: ast.AST) -> List[Path]:
     """Files a module's relative imports run: ``from . import x`` / ``from ..a import b``,
     resolved against the importing file's own package directory."""
@@ -1506,16 +1623,28 @@ def text_of(path: Path) -> str:
         return ""
 
 
-def stdlib_shadows(root: Path, entries: Iterable[str]) -> Dict[str, List[str]]:
+def stdlib_shadows(root: Path, entries: Iterable[str],
+                   extra_dirs: Optional[Dict[Path, Set[str]]] = None) -> Dict[str, List[str]]:
     """{rel file: [hook stems]}: files beside a Python hook named like a standard-library
     module. `sys.path[0]` is the hook's directory, and a stdlib module's own imports search it
     first, so `import json` can run a planted `decoder.py` the hook never names. Hashed whether
-    or not anything imports them."""
+    or not anything imports them.
+
+    ``extra_dirs`` ({directory: hook stems}) are directories a hook adds to ``sys.path``:
+    they are searched the same way, so they are scanned the same way."""
     stdlib = _stdlib_names()
     out: Dict[str, Set[str]] = {}
+    scans: List[Tuple[Path, str, Optional[Path]]] = []
     for rel in entries:
         try:
-            d = (root / rel).resolve().parent
+            own = (root / rel).resolve()
+        except OSError:
+            continue
+        scans.append((own.parent, Path(rel).stem, own))
+    for d, stems in sorted((extra_dirs or {}).items()):
+        scans.extend((d, stem, None) for stem in sorted(stems))
+    for d, stem_of_hook, own in scans:
+        try:
             names = sorted(os.listdir(d))
         except OSError:
             continue
@@ -1526,8 +1655,8 @@ def stdlib_shadows(root: Path, entries: Iterable[str]) -> Dict[str, List[str]]:
                     or (not ext and n in stdlib and (f / "__init__.py").is_file())):
                 f = f / "__init__.py" if not ext else f
                 frel = _rel_or_none(f, root) or _rel_or_none(f, root.resolve())
-                if frel and f != (root / rel).resolve():
-                    out.setdefault(frel, set()).add(Path(rel).stem)
+                if frel and f != own:
+                    out.setdefault(frel, set()).add(stem_of_hook)
     return {k: sorted(v) for k, v in out.items()}
 
 
@@ -1547,7 +1676,8 @@ def venv_startup_files(root: Path, commands: Iterable[str]) -> List[str]:
     return sorted(out)
 
 
-def import_walk(root: Path, entries: Iterable[str]
+def import_walk(root: Path, entries: Iterable[str],
+                dirs_out: Optional[Dict[Path, Set[str]]] = None
                 ) -> Tuple[Dict[str, List[str]], List[str], List[str]]:
     """({rel file: [origin hook stems]}, not-checked notes, rel .py sources whose
     bytecode caches matter) for Python entry points.
@@ -1557,7 +1687,10 @@ def import_walk(root: Path, entries: Iterable[str]
     finder's order. Whatever wins is hashed (a stdlib name shadowed by a sibling
     package or a ``.pyc`` included). A file that cannot be read or parsed raises
     NotEvaluable: its imports cannot be followed, and silence would read as
-    clean."""
+    clean.
+
+    ``dirs_out``, when given, is filled with {directory: origin hook stems} for every
+    directory a hook adds to ``sys.path`` and the kit could work out."""
     rroot = root.resolve()
     out: Dict[str, Set[str]] = {}
     notes: List[str] = []
@@ -1624,6 +1757,10 @@ def import_walk(root: Path, entries: Iterable[str]
                 extras = extras + (d,)
         names, dynamic = _imports(tree, folded)
         dotted = _dotted_imports(tree) if extras else set()
+        if extras:
+            star, star_notes = _star_import_submodules(tree, extras, rel)
+            dotted |= star
+            fnotes.extend(star_notes)
         if dynamic:
             fnotes.append(f"{rel} changes sys.path or loads code dynamically (importlib, "
                           "runpy, __import__, exec/eval of non-literal text): modules loaded "
@@ -1696,6 +1833,9 @@ def import_walk(root: Path, entries: Iterable[str]
         if key not in cache:
             cache[key] = analyse(path, rel, search, base, extras)
         extras2, kids, fnotes = cache[key]
+        if dirs_out is not None:
+            for d in extras2:
+                dirs_out.setdefault(d.resolve(), set()).add(origin)
         for n in fnotes:
             note(n)
         for f, frel, suffix in kids:
@@ -2404,7 +2544,12 @@ def build_global_section(global_dir: Optional[Path] = None) -> dict:
         if not paths:
             unresolved += 1
         for p in paths:
-            seen.setdefault(str(p), {"path": str(p), "sha256": sha256_file(p)})
+            if str(p) not in seen:
+                try:
+                    digest = sha256_file(p)
+                except OSError:
+                    digest = "unreadable"     # recorded and named, never a crash
+                seen[str(p)] = {"path": str(p), "sha256": digest}
     section["files"] = [seen[k] for k in sorted(seen)]
     # Each registration with no hashable file is a coverage hole, not a clean
     # surface: that hook's body can be swapped with nothing noticing. Counted
@@ -2444,7 +2589,11 @@ def check_global(baseline: dict, global_dir: Optional[Path] = None) -> dict:
     # The union, so a recorded script that vanished (or stopped resolving) is
     # named, not just scripts that are still there and changed.
     for path in sorted(set(rec_files) | set(cur_files)):
-        if path not in cur_files:
+        if cur_files.get(path) == "unreadable":
+            out["global_status"] = "drift"
+            out["global_changes"].append(
+                f"global hook script is unreadable, so its content cannot be checked: {path}")
+        elif path not in cur_files:
             out["global_status"] = "drift"
             out["global_changes"].append(f"global hook script GONE or unreadable: {path}")
         elif path in rec_files and rec_files[path] != cur_files[path]:
@@ -2789,10 +2938,11 @@ def current_surface(root: Path, settings: Optional[Sequence[Path]] = None,
     for rel, origins in sorted(called.items()):
         add(rel, [f"{EVENT_CALLED}:{o}" for o in sorted(origins)])
     python_entries = {r for r in regs.python | called_py | mcp_py if (root / r).is_file()}
-    imported, import_notes, sources = import_walk(root, python_entries)
+    path_dirs: Dict[Path, Set[str]] = {}
+    imported, import_notes, sources = import_walk(root, python_entries, path_dirs)
     for rel, origins in imported.items():
         add(rel, [f"{EVENT_IMPORTED}:{o}" for o in origins])
-    for rel, origins in stdlib_shadows(root, python_entries).items():
+    for rel, origins in stdlib_shadows(root, python_entries, path_dirs).items():
         add(rel, [f"{EVENT_IMPORTED}:{o}" for o in origins])
     if (root / CONFIG_REL).is_file():
         add(CONFIG_REL.as_posix(), [EVENT_KIT_CONFIG])

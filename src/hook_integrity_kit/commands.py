@@ -283,7 +283,8 @@ def _chown_recursive_root(command: str, ctx: Context) -> bool:
     return False
 
 
-_GIT_OPTS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace")
+_GIT_OPTS_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                        "--config-env", "--super-prefix", "--attr-source")
 
 
 def _git_sub_args(args: Sequence[str], sub: str) -> Optional[List[str]]:
@@ -339,25 +340,41 @@ def _git_clean_force_directories(command: str, ctx: Context) -> bool:
         flags, _ = _split_flags(rest)
         force = _has_short(flags, "f") or "--force" in flags
         dirs = _has_short(flags, "d")
-        if force and dirs and not _dry_run(flags):
+        if force and dirs and not _dry_run(rest):
             return True
     return False
 
 
-def _dry_run(flags: Sequence[str]) -> bool:
+def _dry_run(args: Sequence[str]) -> bool:
     """Does ``git clean`` end up a dry run? ``-n`` anywhere in a cluster, or ``--dry-run``
     (any abbreviation from ``--dry``... down to ``--d``), unless a later
-    ``--no-dry-run`` (or its abbreviation from ``--no-d``) turns it off again."""
+    ``--no-dry-run`` (or its abbreviation from ``--no-d``) turns it off again.
+
+    The value of ``-e`` / ``--exclude`` is a pattern, not a set of options: ``-e-n``,
+    ``-e -n`` and ``-fde-n`` exclude the pattern ``-n`` and clean for real."""
     dry = False
-    for f in flags:
+    skip = False
+    for f in args:
+        if skip:                         # the value of the option before this word
+            skip = False
+            continue
+        if f == "--":
+            break
         if f.startswith("--"):
-            nm = f[2:].partition("=")[0]
+            nm, eq, _ = f[2:].partition("=")
             if nm and "dry-run".startswith(nm):
                 dry = True
             elif len(nm) >= 4 and "no-dry-run".startswith(nm):
                 dry = False
-        elif f.startswith("-") and "n" in f[1:]:
-            dry = True
+            elif nm and "exclude".startswith(nm) and not eq:
+                skip = True
+        elif f.startswith("-") and len(f) > 1:
+            for k, c in enumerate(f[1:], 1):
+                if c == "e":             # the rest of the cluster, or the next word, is a pattern
+                    skip = k == len(f) - 1
+                    break
+                if c == "n":
+                    dry = True
     return dry
 
 
@@ -527,7 +544,8 @@ def _redirect_to_device(command: str, ctx: Context) -> bool:
 
 # `python -c "...main(['bless'])"` has a `;` between the import and the word, so it needs its own
 # reading: the kit's module and the word bless anywhere in one inline script.
-_PY_INLINE = re.compile(r"\bpython[\d.]*\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\b", _I)
+_PY_INLINE = re.compile(
+    r"\bpython[\d.]*\s+(?:-[A-Za-z]*[WX]\s+\S+\s+|-[A-Za-z]+\s+)*-[A-Za-z]*c\b", _I)
 _PY_KIT_BLESS = re.compile(r"hook_integrity_kit\b.*\bbless\b|\bbless\b.*hook_integrity_kit\b", _I | re.S)
 
 
@@ -545,7 +563,7 @@ def _kit_self_bless(command: str, ctx: Context) -> bool:
 _GT = re.compile(r">(?!&[0-9-])")      # `>&2`, `>&-` duplicate a descriptor: no file is written
 _WRITE_VERB = re.compile(
     r"\b(?:tee|cp|mv|ln|install|rsync|truncate|rm|dd|unlink|curl|wget|patch"
-    r"|git\s+(?:checkout|restore)|tar\s+-?[a-z]*x[a-z]*|gawk\s+-i\s+inplace)\b", _I)
+    r"|git\s+(?:checkout|restore)|gawk\s+-i\s+inplace)\b", _I)
 _FIND_WRITES = re.compile(r"\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)\b", _I)
 # `git diff --output=FILE` (any abbreviation from `--ou`) writes its patch to FILE.
 _OUTPUT_OPT = re.compile(r"--ou[a-z]*", _I)
@@ -707,6 +725,70 @@ def _git_writes_baseline(command: str) -> bool:
     return False
 
 
+def _git_restore_writes_baseline(command: str) -> bool:
+    """``git checkout`` / ``git restore`` naming the baseline or config: it rewrites the
+    file from a commit. Global options (``-C dir``, ``-c k=v``, ``--git-dir=...``,
+    ``--no-pager``) are skipped the same way as for ``archive`` and ``bundle``."""
+    for args in git_invocations(command):
+        for sub in ("checkout", "restore"):
+            rest = _git_sub_args(args, sub)
+            if rest is not None and any(_BASELINE.search(a) for a in rest):
+                return True
+    return False
+
+
+_TAR_LONG_EXTRACT = ("extract", "get")
+_TAR_DIR_OPTS = ("-C", "--directory")
+
+
+def _tar_extracts(args: Sequence[str]) -> bool:
+    """Does this ``tar`` run extract? ``-x`` in any cluster (``-xvf``, ``-vxf``), the old
+    style with no dash (``xf``, ``xvf``: the first word, letters only), ``--extract`` / ``--get``
+    or an abbreviation of either (``--ex``, ``--g``)."""
+    for k, a in enumerate(args):
+        if a == "--":
+            break
+        if a.startswith("--"):
+            nm = a[2:].partition("=")[0]
+            if nm and any(w.startswith(nm) for w in _TAR_LONG_EXTRACT):
+                return True
+        elif a.startswith("-") and len(a) > 1:
+            if "x" in a[1:]:
+                return True
+        elif k == 0 and a.isalpha() and "x" in a:
+            return True
+    return False
+
+
+def _tar_directories(args: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    for k, a in enumerate(args):
+        if a == "--":
+            break
+        if a in _TAR_DIR_OPTS and k + 1 < len(args):
+            out.append(args[k + 1])
+        elif a.startswith("--directory="):
+            out.append(a.partition("=")[2])
+        elif a.startswith("-C") and not a.startswith("--") and len(a) > 2:
+            out.append(a[2:])
+    return out
+
+
+def _tar_writes_baseline(command: str) -> bool:
+    """An extracting ``tar`` that names the baseline or config as a member, or whose
+    target directory (``-C`` / ``--directory``) is ``.claude``, where the archive's own
+    members decide what is overwritten."""
+    for verb_args in (invocations(command, "tar", quoted=True) + invocations(command, "tar")):
+        if not _tar_extracts(verb_args):
+            continue
+        if any(_BASELINE.search(a) for a in verb_args):
+            return True
+        if any(posixpath.basename(posixpath.normpath(d)) == ".claude"
+               for d in _tar_directories(verb_args)):
+            return True
+    return False
+
+
 def _find_writes_baseline(command: str) -> bool:
     """`find . -name hook-integrity.json -delete`: the option may come before the name."""
     return any(re.search(r"\bfind\b", s, _I) and _BASELINE.search(s) and _FIND_WRITES.search(s)
@@ -716,7 +798,8 @@ def _find_writes_baseline(command: str) -> bool:
 def _kit_baseline_shell_write(command: str, ctx: Context) -> bool:
     ends = _ends_of(_GT, command) + _ends_of(_WRITE_VERB, command) + _ends_of(_OUTPUT_OPT, command)
     return (_then_in_segment(command, ends, _BASELINE) or _in_place_names_baseline(command)
-            or _git_writes_baseline(command) or _find_writes_baseline(command))
+            or _git_writes_baseline(command) or _git_restore_writes_baseline(command)
+            or _tar_writes_baseline(command) or _find_writes_baseline(command))
 
 
 _SETTINGS_FILE = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$", _I)
@@ -734,7 +817,7 @@ def _settings_link(command: str, ctx: Context) -> bool:
                     f.startswith("--l") and "link".startswith(f[2:].partition("=")[0])
                     for f in flags)):
                 continue
-            if any(_SETTINGS_FILE.search(_DEV_DOTS.sub("/dev/", o)) for o in operands):
+            if any(_SETTINGS_FILE.search(posixpath.normpath(o)) for o in operands):
                 return True
     return False
 

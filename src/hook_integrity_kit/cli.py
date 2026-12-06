@@ -540,6 +540,9 @@ def cmd_rules(a: argparse.Namespace) -> int:
         print(f"  {r.id:36} {r.description}")
     if settings_rule:
         print(f"  {'claude-settings-hooks':36} edits that change a settings `hooks` block")
+    if writes.permissions_rule_on(cfg):
+        print(f"  {'claude-settings-permissions':36} edits that widen settings permissions "
+              "(bypass mode, catch-all allow, removed deny)")
     print("check-write (note only):")
     for r in list(soft) + list(writes.CONTENT_WARNINGS):
         print(f"  {r.id:36} {r.description}")

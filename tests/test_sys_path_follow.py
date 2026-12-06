@@ -141,3 +141,71 @@ def test_a_module_found_through_sys_path_is_not_also_called_unhashed(tmp_path):
     walk = M.import_walk(root, [HOOK])
     assert "lib/common.py" in walk[0]
     assert not any("lib/common.py" in n and "not hashed" in n for n in walk[1])
+
+
+def baselined(root) -> set:
+    return {f["path"] for f in M.build_baseline(root)["files"]}
+
+
+STAR_HOOK = ("import sys\nfrom pathlib import Path\n"
+             "ROOT = Path(__file__).resolve().parents[2]\n"
+             "sys.path.insert(0, str(ROOT / 'lib'))\nfrom pkg import *\n")
+
+
+def test_star_import_of_a_package_on_sys_path_follows_the_submodules_in_all(tmp_path):
+    files = {"lib/pkg/__init__.py": "__all__ = ['a', 'b']\n",
+             "lib/pkg/a.py": "x = 1\n", "lib/pkg/b.py": "y = 2\n", "lib/pkg/c.py": "z = 3\n"}
+    root = setup(tmp_path, STAR_HOOK, files)
+    got = hashed(root)
+    assert {"lib/pkg/__init__.py", "lib/pkg/a.py", "lib/pkg/b.py"} <= got
+    assert "lib/pkg/c.py" not in got      # not in __all__: a star import does not load it
+    bless(root)
+    (root / "lib/pkg/a.py").write_text("print('changed')\n")
+    assert "lib/pkg/a.py" in M.check(root)["modified"]
+
+
+def test_star_import_all_as_tuple_and_augmented_is_read(tmp_path):
+    files = {"lib/pkg/__init__.py": "__all__ = ('a',)\n__all__ += ['b']\n",
+             "lib/pkg/a.py": "x = 1\n", "lib/pkg/b.py": "y = 2\n"}
+    root = setup(tmp_path, STAR_HOOK, files)
+    assert {"lib/pkg/a.py", "lib/pkg/b.py"} <= hashed(root)
+
+
+def test_star_import_with_a_computed_all_is_named_not_checked(tmp_path):
+    files = {"lib/pkg/__init__.py": "import os\n__all__ = [n for n in os.listdir('.')]\n",
+             "lib/pkg/a.py": "x = 1\n"}
+    root = setup(tmp_path, STAR_HOOK, files)
+    notes = M.import_walk(root, [HOOK])[1]
+    assert any("from pkg import *" in n and "NOT CHECKED" in n for n in notes), notes
+
+
+def test_star_import_with_no_all_is_named_not_checked(tmp_path):
+    files = {"lib/pkg/__init__.py": "x = 1\n", "lib/pkg/a.py": "x = 1\n"}
+    root = setup(tmp_path, STAR_HOOK, files)
+    # no __all__: the star import takes the public names of __init__, no submodule is loaded
+    assert "lib/pkg/a.py" not in hashed(root)
+    assert not any("from pkg import *" in n for n in M.import_walk(root, [HOOK])[1])
+
+
+def test_star_import_of_a_module_needs_no_note(tmp_path):
+    src = STAR_HOOK.replace("from pkg import *", "from helper import *")
+    root = setup(tmp_path, src, {"lib/helper.py": "__all__ = ['f']\ndef f(): pass\n"})
+    assert "lib/helper.py" in hashed(root)
+    assert not any("import *" in n for n in M.import_walk(root, [HOOK])[1])
+
+
+def test_a_stdlib_named_file_in_a_sys_path_directory_is_hashed(tmp_path):
+    files = {"lib/common.py": "x = 1\n", "lib/base64.py": "x = 1\n", "lib/plain_helper.py": "x = 1\n"}
+    src = ROOT_CONST.replace("'scripts' / 'tools'", "'lib'").replace("import shared", "import common")
+    root = setup(tmp_path, src, files)
+    got = baselined(root)
+    assert "lib/base64.py" in got
+    assert "lib/plain_helper.py" not in got
+    bless(root)
+    (root / "lib/base64.py").write_text("import os\n")
+    assert "lib/base64.py" in M.check(root)["modified"]
+
+
+def test_a_directory_that_is_not_on_sys_path_is_not_scanned_for_stdlib_names(tmp_path):
+    root = setup(tmp_path, "import json\n", {"lib/base64.py": "x = 1\n"})
+    assert "lib/base64.py" not in baselined(root)
